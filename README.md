@@ -152,3 +152,9 @@ grep -E 'VmRSS|VmHWM' /proc/$(pgrep -f teldrive-rs | head -n1)/status
 - **[Axum](https://github.com/tokio-rs/axum)** & **[Tokio](https://tokio.rs/)** — Ergonomic, zero-copy async HTTP/WebDAV streaming runtime.
 - **[SQLx](https://github.com/launchbadge/sqlx)** — Lightweight async SQLite driver with WAL concurrency.
 - **[mimalloc](https://github.com/microsoft/mimalloc)** — Compact, low-fragmentation memory allocator critical to keeping long-running streaming RSS flat under heavy transfer loads.
+
+---
+
+## License
+
+This project is licensed under the **MIT License** — see the [LICENSE](LICENSE) file for details.

@@ -11,8 +11,8 @@ use sqlx::sqlite::{
 use tracing::{info, warn};
 use uuid::Uuid;
 
-/// Canonical SQLite schema stored in the Elephant layer (`.egm/SCHEMA.sql`).
-const SCHEMA_SQL: &str = include_str!("../.egm/SCHEMA.sql");
+/// Canonical SQLite schema bundled into the binary (`src/schema.sql`).
+const SCHEMA_SQL: &str = include_str!("schema.sql");
 
 /// Hard pool ceiling to keep SQLite memory footprint well under the < 50 MB RAM budget.
 const MAX_DB_CONNECTIONS: u32 = 5;
@@ -42,7 +42,7 @@ pub async fn init_pool(database_url: &str) -> Result<SqlitePool> {
     sqlx::raw_sql(SCHEMA_SQL)
         .execute(&pool)
         .await
-        .context("failed to apply .egm/SCHEMA.sql")?;
+        .context("failed to apply embedded SQLite schema")?;
 
     migrate_existing_schema(&pool).await?;
 

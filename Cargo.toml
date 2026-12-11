@@ -2,6 +2,9 @@
 name = "teldrive-rs"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+description = "Low-RAM (< 50 MB) Rust WebDAV storage backend powered by Telegram Channels & Forum Topics"
+repository = "https://github.com/kernux7ishere/teledrive-rs"
 
 [dependencies]
 anyhow = "1.0.105"

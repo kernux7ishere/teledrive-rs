@@ -1,8 +1,12 @@
 /target
 /teldrive-rs
+.egm/
 .env
 .env.*
 !.env.example
+*.bak
+*.log
+*.tmp
 *.session
 *.session.tmp
 *.session-wal
