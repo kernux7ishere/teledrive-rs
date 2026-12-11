@@ -62,11 +62,13 @@ impl TgConfig {
             bail!("TG_API_HASH must not be empty");
         }
 
-        let channel_id: i64 = env::var("TG_CHANNEL_ID")
+        let raw_channel_id: i64 = env::var("TG_CHANNEL_ID")
             .context("missing required environment variable TG_CHANNEL_ID")?
             .trim()
             .parse()
             .context("TG_CHANNEL_ID must be a valid 64-bit integer")?;
+        let channel_id = db::normalize_channel_id(raw_channel_id)
+            .context("TG_CHANNEL_ID is not a valid Telegram channel/supergroup ID")?;
 
         let premium_account = env::var("PREMIUM_ACCOUNT")
             .ok()
@@ -295,6 +297,19 @@ impl FileSession {
         let guard = self.data.lock().map_err(|_| anyhow::anyhow!("session mutex poisoned"))?;
         self.persist_locked(&guard)
             .with_context(|| format!("failed to save Telegram session to '{}'", self.path.display()))
+    }
+
+    /// Returns the cached self Telegram user bare ID from the session peer table, if present.
+    pub fn cached_self_user_id(&self) -> Option<i64> {
+        let guard = self.data.lock().ok()?;
+        guard.peer_infos.values().find_map(|info| match info {
+            PeerInfo::User {
+                id,
+                is_self: Some(true),
+                ..
+            } if *id > 0 => Some(*id),
+            _ => None,
+        })
     }
 }
 
@@ -613,6 +628,91 @@ pub async fn connect_existing(cfg: &TgConfig) -> Result<TgClient> {
     Ok(tg)
 }
 
+/// Target channel and Forum Topic decision resolved for a WebDAV upload path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedUploadTarget {
+    pub channel_id: i64,
+    pub enable_topics: bool,
+    pub topic_name: Option<String>,
+    pub matched_route: Option<String>,
+}
+
+/// Resolves the target Telegram channel and Forum Topic name for a WebDAV file path
+/// using case-insensitive segment-by-segment longest-prefix matching against `routes`.
+///
+/// - When a route matches (e.g. `Personal -> 111` for `/Personal/Photos/2026/a.jpg`,
+///   or `Storage/Share -> 222` for `/Storage/Share/Apps/b.apk`):
+///   - Uses that route's `channel_id` and `enable_topics`.
+///   - If `enable_topics` is true, picks the folder segment immediately following the matched
+///     prefix (`"Photos"`, `"Apps"`). If the file sits directly under the prefix (e.g.
+///     `/Personal/note.txt`), `topic_name` is `None` (General thread).
+/// - When no route matches: falls back to `default_channel_id` and `default_enable_topics`,
+///   preserving the level-1 folder as `topic_name` (or `None` for root-level files).
+pub fn resolve_upload_target(
+    segments: &[String],
+    routes: &[db::ChannelRoute],
+    default_channel_id: i64,
+    default_enable_topics: bool,
+) -> ResolvedUploadTarget {
+    let folder_segments: &[String] = if segments.len() >= 2 {
+        &segments[..segments.len() - 1]
+    } else {
+        &[]
+    };
+
+    let mut best: Option<(&db::ChannelRoute, usize)> = None;
+
+    for route in routes {
+        let prefix_segs: Vec<&str> = route
+            .path_prefix
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if prefix_segs.is_empty() || folder_segments.len() < prefix_segs.len() {
+            continue;
+        }
+
+        let matches = folder_segments
+            .iter()
+            .zip(prefix_segs.iter())
+            .all(|(f, p)| f.to_lowercase() == p.to_lowercase());
+
+        if matches {
+            let len = prefix_segs.len();
+            if best.is_none_or(|(_, best_len)| len > best_len) {
+                best = Some((route, len));
+            }
+        }
+    }
+
+    if let Some((route, prefix_len)) = best {
+        let enable_topics = route.topics_enabled();
+        let topic_name = if enable_topics && folder_segments.len() > prefix_len {
+            Some(folder_segments[prefix_len].clone())
+        } else {
+            None
+        };
+        ResolvedUploadTarget {
+            channel_id: route.channel_id,
+            enable_topics,
+            topic_name,
+            matched_route: Some(route.path_prefix.clone()),
+        }
+    } else {
+        let topic_name = if default_enable_topics {
+            extract_top_level_folder(segments).map(ToOwned::to_owned)
+        } else {
+            None
+        };
+        ResolvedUploadTarget {
+            channel_id: default_channel_id,
+            enable_topics: default_enable_topics,
+            topic_name,
+            matched_route: None,
+        }
+    }
+}
+
 /// Extracts the level-1 folder name from parsed WebDAV path segments.
 ///
 /// - `["Backup", "2026", "a.zip"]` -> `Some("Backup")`
@@ -630,7 +730,7 @@ pub fn extract_top_level_folder(segments: &[String]) -> Option<&str> {
 /// Extracts the level-1 folder name directly from a raw WebDAV URL path string.
 ///
 /// - `"/Backup/2026/a.zip"` -> `Some("Backup")`
-/// - `"/Phim%20HD/demo.mkv"` -> `Some("Phim HD")`
+/// - `"/Movies%20HD/demo.mkv"` -> `Some("Movies HD")`
 /// - `"/root.txt"` -> `None`
 /// - `"/"` -> `None`
 pub fn extract_top_level_folder_from_path(raw_path: &str) -> Option<String> {
@@ -877,8 +977,8 @@ mod tests {
             Some("Backup".to_string())
         );
         assert_eq!(
-            extract_top_level_folder_from_path("/Phim%20HD/2026/demo.mkv"),
-            Some("Phim HD".to_string())
+            extract_top_level_folder_from_path("/Movies%20HD/2026/demo.mkv"),
+            Some("Movies HD".to_string())
         );
         assert_eq!(extract_top_level_folder_from_path("/root.txt"), None);
         assert_eq!(extract_top_level_folder_from_path("/"), None);
@@ -931,5 +1031,85 @@ mod tests {
             normalize_proxy_url("  socks5h://127.0.0.1:1080  "),
             Some("socks5://127.0.0.1:1080".to_string())
         );
+    }
+
+    #[test]
+    fn resolve_upload_target_longest_prefix_topics_and_fallback() {
+        let routes = vec![
+            db::ChannelRoute {
+                id: 1,
+                path_prefix: "Personal".to_string(),
+                channel_id: 111,
+                enable_topics: 1,
+                created_at: 0,
+            },
+            db::ChannelRoute {
+                id: 2,
+                path_prefix: "Storage".to_string(),
+                channel_id: 200,
+                enable_topics: 1,
+                created_at: 0,
+            },
+            db::ChannelRoute {
+                id: 3,
+                path_prefix: "Storage/Share".to_string(),
+                channel_id: 222,
+                enable_topics: 1,
+                created_at: 0,
+            },
+            db::ChannelRoute {
+                id: 4,
+                path_prefix: "Archive".to_string(),
+                channel_id: 333,
+                enable_topics: 0,
+                created_at: 0,
+            },
+        ];
+
+        let segs = |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| (*s).to_string()).collect() };
+
+        // 1. Top-level route with subfolder -> topic is segment immediately after prefix
+        let t1 = resolve_upload_target(&segs(&["Personal", "Photos", "2026", "a.jpg"]), &routes, 999, true);
+        assert_eq!(t1.channel_id, 111);
+        assert!(t1.enable_topics);
+        assert_eq!(t1.topic_name.as_deref(), Some("Photos"));
+        assert_eq!(t1.matched_route.as_deref(), Some("Personal"));
+
+        // 2. Subfolder route beats shorter parent route (longest-prefix match, case-insensitive)
+        let t2 = resolve_upload_target(&segs(&["storage", "SHARE", "Apps", "b.apk"]), &routes, 999, true);
+        assert_eq!(t2.channel_id, 222);
+        assert!(t2.enable_topics);
+        assert_eq!(t2.topic_name.as_deref(), Some("Apps"));
+        assert_eq!(t2.matched_route.as_deref(), Some("Storage/Share"));
+
+        // 3. File directly under route prefix -> topic_name = None (General)
+        let t3 = resolve_upload_target(&segs(&["Personal", "note.txt"]), &routes, 999, true);
+        assert_eq!(t3.channel_id, 111);
+        assert!(t3.enable_topics);
+        assert_eq!(t3.topic_name, None);
+
+        // 4. Route with --no-topics -> topic_name = None even with nested subfolders
+        let t4 = resolve_upload_target(&segs(&["Archive", "2026", "dump.tar"]), &routes, 999, true);
+        assert_eq!(t4.channel_id, 333);
+        assert!(!t4.enable_topics);
+        assert_eq!(t4.topic_name, None);
+
+        // 5. Unmatched path falls back to default TG_CHANNEL_ID & ENABLE_TOPICS (level-1 folder)
+        let t5 = resolve_upload_target(&segs(&["Backup", "2026", "db.sql"]), &routes, 999, true);
+        assert_eq!(t5.channel_id, 999);
+        assert!(t5.enable_topics);
+        assert_eq!(t5.topic_name.as_deref(), Some("Backup"));
+        assert_eq!(t5.matched_route, None);
+
+        // 6. Unmatched path with default ENABLE_TOPICS=false -> topic_name = None
+        let t6 = resolve_upload_target(&segs(&["Backup", "2026", "db.sql"]), &routes, 999, false);
+        assert_eq!(t6.channel_id, 999);
+        assert!(!t6.enable_topics);
+        assert_eq!(t6.topic_name, None);
+
+        // 7. Root-level file -> fallback default channel, topic_name = None
+        let t7 = resolve_upload_target(&segs(&["root.txt"]), &routes, 999, true);
+        assert_eq!(t7.channel_id, 999);
+        assert_eq!(t7.topic_name, None);
     }
 }

@@ -1,6 +1,6 @@
 # `teldrive-rs` — Elephant Progress Tracker
 
-Cập nhật lần cuối: `2026-12-10` — **TRẠNG THÁI DỰ ÁN: `DONE`**
+Cập nhật lần cuối: `2026-12-11` — **TRẠNG THÁI DỰ ÁN: `DONE` (Goldfish 0–5)**
 
 ## Bảng Trạng thái Milestone
 
@@ -11,6 +11,7 @@ Cập nhật lần cuối: `2026-12-10` — **TRẠNG THÁI DỰ ÁN: `DONE`**
 | **Goldfish 2** | Lõi truyền tải streaming `src/transfer.rs` (`512 KB`, `Semaphore(4)`, cắt file > 2 GB / 4 GB, HTTP `Range`, `FloodWait` & `FILE_REFERENCE_EXPIRED`) | `DONE` | `TransferEngine` (`upload_stream` known + unknown `-1`, `download_range` + `delete_parts`), `TeldriveRetryPolicy`, 6 unit test mới (`8 passed`). |
 | **Goldfish 3** | WebDAV Server (`src/webdav.rs`) + Tích hợp `src/main.rs` + Integration Tests + `README.md` + Release Build | `DONE` | Đầy đủ Basic Auth + `OPTIONS/PROPFIND/GET/HEAD/PUT/MKCOL/DELETE/MOVE/COPY`, streaming HTTP `Range` (`206`), graceful shutdown (`Ctrl+C`/`SIGTERM` + WAL checkpoint), `clippy -D warnings` sạch, `11/11` test pass, `cargo build --release` thành công (`14 MB`). |
 | **Goldfish 4** | Phân loại file theo **Telegram Forum Topics (Threads)** (`ENABLE_TOPICS=true`) + Migration SQLite an toàn | `DONE` | Thêm `files.topic_id` + bảng `folder_topics` + migration an toàn cho DB cũ; tra cứu/tự tạo Forum Topic qua raw TL (`messages.getForumTopics` / `messages.createForumTopic`) và gắn `.reply_to(topic_id)` khi upload; `clippy -D warnings` sạch, `14/14` test pass, release build `14 MB`. |
+| **Goldfish 5** | Định tuyến **đa Channel/Supergroup động (SQLite WAL hot-reload)** + Phân tầng Forum Topic + CLI `route` / `rclone-config` + `setup.sh` | `DONE` | Bảng `channel_routes`, Longest-Prefix Match (root & subfolder, không phân biệt hoa thường), phân tầng Topic ngay sau prefix, CLI `route add/ls/rm` & `rclone-config`, `.env.example` 4 nhóm tối giản (`WEBDAV_HOST`), `setup.sh` (`bash -n` OK), `clippy -D warnings` sạch, `18/18` test pass, release build `7.5 MB` đồng bộ ra host. |
 
 ---
 
@@ -63,3 +64,25 @@ Cập nhật lần cuối: `2026-12-10` — **TRẠNG THÁI DỰ ÁN: `DONE`**
   - `cargo clippy --all-targets -- -D warnings`: **PASS** (0 lỗi, 0 cảnh báo).
   - `cargo test`: **PASS** (`14 passed; 0 failed` — bổ sung 3 test mới: `extract_top_level_folder_from_webdav_paths`, `extract_created_topic_id_parses_updates_variants`, `migration_adds_topic_id_to_legacy_files_table`, cùng kiểm tra `folder_topics` trong `init_pool_applies_schema_and_pragmas`).
   - `cargo build --release`: **PASS** (`/workspace/teldrive/target/release/teldrive-rs`, kích thước `14 MB`).
+
+### Goldfish 5 — Định tuyến Đa Channel Động (SQLite WAL Hot-Reload), CLI & `setup.sh`
+- **Chuẩn hóa `.env.example` tối giản (4 nhóm):**
+  - Nhóm 1: `TG_API_ID`, `TG_API_HASH`, `TG_SESSION_PATH`, `TG_PROXY_URL`, `PREMIUM_ACCOUNT`.
+  - Nhóm 2 (fallback): `TG_CHANNEL_ID`, `ENABLE_TOPICS`.
+  - Nhóm 3: `WEBDAV_HOST` (mặc định `127.0.0.1`), `WEBDAV_PORT` (mặc định `8080`), `WEBDAV_USER`, `WEBDAV_PASS`.
+  - Nhóm 4: `DATABASE_URL` (mặc định `sqlite:teldrive.db`), `RUST_LOG`.
+- **SQLite `channel_routes` & Migration an toàn (`.egm/SCHEMA.sql`, `src/db.rs`):**
+  - Thêm bảng `channel_routes (id, path_prefix UNIQUE COLLATE NOCASE, channel_id, enable_topics, created_at)` tương thích ngược với `teldrive.db` hiện có.
+  - Bổ sung `normalize_route_prefix`, `normalize_channel_id` (chấp nhận `-100...` lẫn bare ID), `upsert_channel_route`, `list_channel_routes`, `delete_channel_route`, `resolve_primary_user_id`, và `ensure_route_folders` (tạo idempotent cây thư mục ảo trong bảng `files`).
+- **Định tuyến đa Channel & phân tầng Forum Topic (`src/tg.rs`, `src/transfer.rs`, `src/webdav.rs`):**
+  - `tg::resolve_upload_target`: Longest-Prefix Match theo từng segment không phân biệt hoa thường; lấy segment ngay sau prefix khớp làm `topic_name` (file trực tiếp dưới prefix hoặc route `--no-topics` $\rightarrow$ `None`); fallback về `TG_CHANNEL_ID` + `ENABLE_TOPICS` nếu không khớp route nào.
+  - `webdav::handle_put`: đọc trực tiếp `channel_routes` từ SQLite WAL trên mỗi lần `PUT` (hot-reload tức thì không cần restart server).
+  - `TransferEngine`: nhận `target_channel_id` rõ ràng cho `resolve_topic_for_folder` (cache `folder_topics` theo `(user_id, channel_id, folder_name)`) và `upload_stream` (ghi đúng `target_channel_id` vào `file_parts`); `download_range` và `delete_parts` luôn phân giải peer theo `part.channel_id` lưu trong `file_parts`.
+- **Nhóm lệnh CLI & `setup.sh` (`src/main.rs`, `setup.sh`):**
+  - Thêm `teldrive-rs route add <path_prefix> <channel_id> [--no-topics]`, `teldrive-rs route ls`, `teldrive-rs route rm <path_prefix>`, và `teldrive-rs rclone-config` (tự gọi `rclone obscure` nếu có, xuất `[tgdrive]` + các remote `type = alias` dạng `[tg-<slug>]`).
+  - `teldrive-rs serve` lắng nghe `WEBDAV_HOST:WEBDAV_PORT` và tự chạy `ensure_route_folders` lúc khởi động.
+  - Tạo `/home/admin/teldrive/setup.sh` (`chmod +x`, xác minh sạch bằng `bash -n`) hỗ trợ nhập `.env` (backup `.env.bak`, `chmod 600 .env`), tự kiểm tra/chạy `login`, menu vòng lặp quản lý route gọi thẳng `./teldrive-rs route ls|add|rm`, xuất `rclone-config` và tùy chọn cài `systemd` (`/etc/systemd/system/teldrive.service`, `MemoryMax=120M`, `KillSignal=SIGTERM`).
+- **Kiểm chứng cuối cùng qua MCP `box` & đồng bộ host:**
+  - `cargo clippy --all-targets -- -D warnings`: **PASS** (`0` lỗi, `0` cảnh báo).
+  - `cargo test`: **PASS** (`18 passed; 0 failed` — `17` lib + `1` bin test).
+  - `cargo build --release`: **PASS** (`/workspace/teldrive/target/release/teldrive-rs`, `7.5 MB`, đã copy bit-for-bit ra `/home/admin/teldrive/teldrive-rs` khớp SHA-256).

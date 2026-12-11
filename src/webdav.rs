@@ -19,6 +19,7 @@ use tokio_util::io::StreamReader;
 use tracing::{debug, error, warn};
 use uuid::Uuid;
 
+use crate::db;
 use crate::tg;
 use crate::transfer::{FilePartRecord, TransferEngine};
 
@@ -40,6 +41,7 @@ const HREF_ENCODE_SET: &AsciiSet = &CONTROLS
 /// WebDAV HTTP server configuration loaded from environment variables.
 #[derive(Debug, Clone)]
 pub struct WebDavConfig {
+    pub host: String,
     pub port: u16,
     pub user: String,
     pub pass: String,
@@ -47,6 +49,12 @@ pub struct WebDavConfig {
 
 impl WebDavConfig {
     pub fn from_env() -> Result<Self> {
+        let host = env::var("WEBDAV_HOST")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "127.0.0.1".to_string());
+
         let port: u16 = env::var("WEBDAV_PORT")
             .unwrap_or_else(|_| "8080".to_string())
             .trim()
@@ -65,7 +73,12 @@ impl WebDavConfig {
             bail!("WEBDAV_PASS must not be empty");
         }
 
-        Ok(Self { port, user, pass })
+        Ok(Self {
+            host,
+            port,
+            user,
+            pass,
+        })
     }
 }
 
@@ -462,11 +475,38 @@ async fn handle_put(state: &WebDavState, segments: &[String], req: Request) -> R
                 .into_response());
         };
 
-        if let Some(top_folder) = tg::extract_top_level_folder(segments) {
+        // Hot-reload multi-channel routes directly from SQLite WAL on every upload.
+        let routes = db::list_channel_routes(&state.pool).await?;
+        let target = tg::resolve_upload_target(
+            segments,
+            &routes,
+            transfer.channel_id(),
+            transfer.topics_enabled(),
+        );
+
+        debug!(
+            target_channel_id = target.channel_id,
+            enable_topics = target.enable_topics,
+            topic_name = target.topic_name.as_deref().unwrap_or("<none>"),
+            matched_route = target.matched_route.as_deref().unwrap_or("<default>"),
+            "Resolved WebDAV PUT upload route"
+        );
+
+        if let Some(ref topic_name) = target.topic_name {
             resolved_topic_id = transfer
-                .resolve_topic_for_folder(state.user_id, top_folder)
+                .resolve_topic_for_folder(
+                    state.user_id,
+                    target.channel_id,
+                    target.enable_topics,
+                    topic_name,
+                )
                 .await
-                .with_context(|| format!("failed resolving Telegram Forum Topic for '{top_folder}'"))?;
+                .with_context(|| {
+                    format!(
+                        "failed resolving Telegram Forum Topic '{topic_name}' in channel {}",
+                        target.channel_id
+                    )
+                })?;
         }
 
         let data_stream = req
@@ -476,7 +516,14 @@ async fn handle_put(state: &WebDavState, segments: &[String], req: Request) -> R
         let stream_reader = StreamReader::new(data_stream);
 
         match transfer
-            .upload_stream(&new_file_id, name, expected_size, resolved_topic_id, stream_reader)
+            .upload_stream(
+                &new_file_id,
+                name,
+                expected_size,
+                target.channel_id,
+                resolved_topic_id,
+                stream_reader,
+            )
             .await
         {
             Ok(outcome) => i64::try_from(outcome.total_bytes).context("uploaded size overflow")?,

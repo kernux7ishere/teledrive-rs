@@ -344,3 +344,15 @@ CREATE TABLE IF NOT EXISTS folder_topics (
     updated_at  INTEGER NOT NULL DEFAULT (unixepoch()),
     PRIMARY KEY (user_id, channel_id, folder_name)
 );
+
+-- ----------------------------------------------------------------------------
+-- 8. Dynamic Multi-Channel Routing (Hot-Reloaded via SQLite WAL)
+-- ----------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS channel_routes (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    path_prefix   TEXT    NOT NULL UNIQUE COLLATE NOCASE,
+    channel_id    INTEGER NOT NULL,
+    enable_topics INTEGER NOT NULL DEFAULT 1,
+    created_at    INTEGER NOT NULL
+);

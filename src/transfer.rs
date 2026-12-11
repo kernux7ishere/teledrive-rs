@@ -151,36 +151,38 @@ impl TransferEngine {
         max_part_limit(self.premium_account)
     }
 
-    /// Resolves or creates the Telegram Forum Topic ID for a level-1 folder name when
-    /// `ENABLE_TOPICS=true`. Serialized via `topic_lock` to avoid duplicate topics on races.
+    /// Resolves or creates the Telegram Forum Topic ID for `folder_name` in `target_channel_id`
+    /// when `enable_topics` is true. Serialized via `topic_lock` to avoid duplicate topics on races.
     pub async fn resolve_topic_for_folder(
         &self,
         user_id: i64,
+        target_channel_id: i64,
+        enable_topics: bool,
         folder_name: &str,
     ) -> Result<Option<i32>> {
-        if !self.enable_topics {
+        if !enable_topics {
             return Ok(None);
         }
 
         if let Some(cached) =
-            db::get_folder_topic(&self.pool, user_id, self.channel_id, folder_name).await?
+            db::get_folder_topic(&self.pool, user_id, target_channel_id, folder_name).await?
         {
             return Ok(Some(cached));
         }
 
         let _guard = self.topic_lock.lock().await;
         if let Some(cached) =
-            db::get_folder_topic(&self.pool, user_id, self.channel_id, folder_name).await?
+            db::get_folder_topic(&self.pool, user_id, target_channel_id, folder_name).await?
         {
             return Ok(Some(cached));
         }
 
-        let peer = self.resolve_channel_peer(self.channel_id).await?;
+        let peer = self.resolve_channel_peer(target_channel_id).await?;
         let topic_id = tg::get_or_create_forum_topic(
             &self.client,
             &self.pool,
             user_id,
-            self.channel_id,
+            target_channel_id,
             peer,
             folder_name,
         )
@@ -188,9 +190,10 @@ impl TransferEngine {
         Ok(Some(topic_id))
     }
 
-    /// Streams an `AsyncRead` payload into Telegram in strict `512 KiB` chunks, automatically
-    /// splitting into sequential Telegram documents whenever size exceeds `max_part_size()`
-    /// (`2000 MiB` standard / `4000 MiB` premium), and records every part in `file_parts`.
+    /// Streams an `AsyncRead` payload into `target_channel_id` on Telegram in strict `512 KiB`
+    /// chunks, automatically splitting into sequential Telegram documents whenever size exceeds
+    /// `max_part_size()` (`2000 MiB` standard / `4000 MiB` premium), and records every part in
+    /// `file_parts`.
     ///
     /// - Pass `expected_size >= 0` when `Content-Length` is known (uses `Client::upload_stream`).
     /// - Pass `expected_size = -1` for open-ended streams such as chunked WebDAV `PUT`.
@@ -199,6 +202,7 @@ impl TransferEngine {
         file_id: &str,
         file_name: &str,
         expected_size: i64,
+        target_channel_id: i64,
         topic_id: Option<i32>,
         mut reader: R,
     ) -> Result<UploadOutcome>
@@ -219,7 +223,7 @@ impl TransferEngine {
             .await
             .context("transfer semaphore closed")?;
 
-        let peer = self.resolve_channel_peer(self.channel_id).await?;
+        let peer = self.resolve_channel_peer(target_channel_id).await?;
         let max_part = self.max_part_size();
 
         let outcome = if expected_size >= 0 {
@@ -228,14 +232,23 @@ impl TransferEngine {
                 file_name,
                 expected_size as u64,
                 max_part,
+                target_channel_id,
                 peer,
                 topic_id,
                 &mut reader,
             )
             .await?
         } else {
-            self.upload_unknown_size(file_id, file_name, max_part, peer, topic_id, &mut reader)
-                .await?
+            self.upload_unknown_size(
+                file_id,
+                file_name,
+                max_part,
+                target_channel_id,
+                peer,
+                topic_id,
+                &mut reader,
+            )
+            .await?
         };
 
         info!(
@@ -243,7 +256,7 @@ impl TransferEngine {
             file_name,
             total_bytes = outcome.total_bytes,
             part_count = outcome.parts.len(),
-            channel_id = self.channel_id,
+            channel_id = target_channel_id,
             ?topic_id,
             "Completed streaming upload to Telegram"
         );
@@ -258,6 +271,7 @@ impl TransferEngine {
         file_name: &str,
         expected_size: u64,
         max_part_size: u64,
+        target_channel_id: i64,
         peer: PeerRef,
         topic_id: Option<i32>,
         reader: &mut R,
@@ -293,7 +307,15 @@ impl TransferEngine {
             }
 
             let record = self
-                .publish_and_record_part(file_id, peer, topic_id, plan.part_no, plan.size, uploaded)
+                .publish_and_record_part(
+                    file_id,
+                    target_channel_id,
+                    peer,
+                    topic_id,
+                    plan.part_no,
+                    plan.size,
+                    uploaded,
+                )
                 .await?;
             stored_parts.push(record);
         }
@@ -304,11 +326,13 @@ impl TransferEngine {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn upload_unknown_size<R>(
         &self,
         file_id: &str,
         file_name: &str,
         max_part_size: u64,
+        target_channel_id: i64,
         peer: PeerRef,
         topic_id: Option<i32>,
         reader: &mut R,
@@ -348,7 +372,15 @@ impl TransferEngine {
 
                 let plain_size = first_len as u64;
                 let record = self
-                    .publish_and_record_part(file_id, peer, topic_id, part_no, plain_size, uploaded)
+                    .publish_and_record_part(
+                        file_id,
+                        target_channel_id,
+                        peer,
+                        topic_id,
+                        part_no,
+                        plain_size,
+                        uploaded,
+                    )
                     .await?;
                 total_bytes += plain_size;
                 stored_parts.push(record);
@@ -395,7 +427,15 @@ impl TransferEngine {
             );
 
             let record = self
-                .publish_and_record_part(file_id, peer, topic_id, part_no, bytes_in_part, uploaded)
+                .publish_and_record_part(
+                    file_id,
+                    target_channel_id,
+                    peer,
+                    topic_id,
+                    part_no,
+                    bytes_in_part,
+                    uploaded,
+                )
                 .await?;
             total_bytes += bytes_in_part;
             stored_parts.push(record);
@@ -432,9 +472,11 @@ impl TransferEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_and_record_part(
         &self,
         file_id: &str,
+        target_channel_id: i64,
         peer: PeerRef,
         topic_id: Option<i32>,
         part_no: i32,
@@ -450,7 +492,9 @@ impl TransferEngine {
             self.client.send_message(peer, input)
         })
         .await
-        .with_context(|| format!("failed to publish part {part_no} to channel {}", self.channel_id))?;
+        .with_context(|| {
+            format!("failed to publish part {part_no} to channel {target_channel_id}")
+        })?;
 
         let message_id = i64::from(msg.id());
         let stored_size = msg
@@ -472,7 +516,7 @@ impl TransferEngine {
 
         let record = FilePartRecord {
             part_no,
-            channel_id: self.channel_id,
+            channel_id: target_channel_id,
             message_id,
             plain_size: i64::try_from(plain_size).context("plain_size overflow i64")?,
             stored_size: i64::try_from(stored_size).context("stored_size overflow i64")?,
@@ -489,7 +533,7 @@ impl TransferEngine {
         debug!(
             file_id,
             part_no,
-            channel_id = self.channel_id,
+            channel_id = target_channel_id,
             message_id,
             plain_size,
             stored_size,
