@@ -1,0 +1,13 @@
+/target
+/teldrive-rs
+.env
+.env.*
+!.env.example
+*.session
+*.session.tmp
+*.session-wal
+*.session-shm
+*.db
+*.db-wal
+*.db-shm
+_ref_*

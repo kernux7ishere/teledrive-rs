@@ -1,0 +1,36 @@
+[package]
+name = "teldrive-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
+dotenvy = "0.15.7"
+futures-util = "0.3.34"
+grammers-client = "0.12.0"
+grammers-mtsender = { version = "0.12.0", features = ["proxy"] }
+grammers-session = { version = "0.12.0", default-features = false, features = ["serde"] }
+http = "1.6.0"
+mimalloc = "0.1.52"
+percent-encoding = "2.3.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["io"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tower = { version = "0.5.3", features = ["util"] }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
